@@ -1,0 +1,248 @@
+//! Traits for tmux operations to enable testing with mocks.
+
+use anyhow::Result;
+
+#[cfg(feature = "test-mocks")]
+use mockall::automock;
+
+/// Operations for tmux window management
+#[cfg_attr(feature = "test-mocks", automock)]
+pub trait TmuxOperations: Send + Sync {
+    /// Create a new tmux window. `keep_shell_on_exit=true` drops to a shell
+    /// after `command` exits (task panes); `false` lets tmux close the window
+    /// (orchestrator, where a leftover shell looks like a zombie).
+    fn create_window(
+        &self,
+        session: &str,
+        window_name: &str,
+        working_dir: &str,
+        command: Option<String>,
+        keep_shell_on_exit: bool,
+    ) -> Result<()>;
+
+    /// Kill a tmux window
+    fn kill_window(&self, target: &str) -> Result<()>;
+
+    /// Check if a window exists
+    fn window_exists(&self, target: &str) -> Result<bool>;
+
+    /// Send keys to a window (with Enter at the end)
+    fn send_keys(&self, target: &str, keys: &str) -> Result<()>;
+
+    /// Send keys to a window without pressing Enter
+    fn send_keys_literal(&self, target: &str, keys: &str) -> Result<()>;
+
+    /// Paste a block of text into a pane using tmux load-buffer + paste-buffer.
+    /// This sends proper bracketed paste sequences to the target pane.
+    fn paste_text(&self, target: &str, text: &str) -> Result<()>;
+
+    /// Capture pane content
+    fn capture_pane(&self, target: &str) -> Result<String>;
+
+    /// Capture pane content with history (returns raw bytes for ANSI parsing)
+    fn capture_pane_with_history(&self, target: &str, history_lines: i32) -> Vec<u8>;
+
+    /// Get cursor position and pane height: (cursor_y, pane_height)
+    fn get_cursor_info(&self, target: &str) -> Option<(usize, usize)>;
+
+    /// Resize a tmux window
+    fn resize_window(&self, target: &str, width: u16, height: u16) -> Result<()>;
+
+    /// Get the current command running in a pane (e.g. "claude", "bash", "zsh")
+    fn pane_current_command(&self, target: &str) -> Option<String>;
+
+    /// Check if a session exists
+    fn has_session(&self, session: &str) -> bool;
+
+    /// Create a new detached session
+    fn create_session(&self, session: &str, working_dir: &str) -> Result<()>;
+}
+
+/// Real implementation using actual tmux commands
+pub struct RealTmuxOps;
+
+impl TmuxOperations for RealTmuxOps {
+    fn create_window(
+        &self,
+        session: &str,
+        window_name: &str,
+        working_dir: &str,
+        command: Option<String>,
+        keep_shell_on_exit: bool,
+    ) -> Result<()> {
+        let mut cmd = std::process::Command::new("tmux");
+        let target = format!("{}:", session);
+        cmd.args(["-L", super::AGENT_SERVER])
+            .args(["new-window", "-d", "-t", &target, "-n", window_name])
+            .args(["-c", working_dir]);
+
+        if let Some(ref shell_cmd) = command {
+            if keep_shell_on_exit {
+                let wrapped = format!("{}; exec $SHELL", shell_cmd);
+                cmd.args(["sh", "-c", &wrapped]);
+            } else {
+                cmd.args(["sh", "-c", shell_cmd]);
+            }
+        }
+
+        let output = cmd.output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut details = String::new();
+            if !stderr.trim().is_empty() {
+                details.push_str(stderr.trim());
+            }
+            if !stdout.trim().is_empty() {
+                if !details.is_empty() {
+                    details.push_str(" | ");
+                }
+                details.push_str(stdout.trim());
+            }
+            if details.is_empty() {
+                anyhow::bail!("Failed to create tmux window");
+            } else {
+                anyhow::bail!("Failed to create tmux window: {}", details);
+            }
+        }
+        Ok(())
+    }
+
+    fn kill_window(&self, target: &str) -> Result<()> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["kill-window", "-t", target])
+            .output()?;
+        Ok(())
+    }
+
+    fn window_exists(&self, target: &str) -> Result<bool> {
+        let output = std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["list-windows", "-t", target])
+            .output()?;
+        Ok(output.status.success())
+    }
+
+    fn send_keys(&self, target: &str, keys: &str) -> Result<()> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["send-keys", "-t", target, keys])
+            .output()?;
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["send-keys", "-t", target, "Enter"])
+            .output()?;
+        Ok(())
+    }
+
+    fn send_keys_literal(&self, target: &str, keys: &str) -> Result<()> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["send-keys", "-t", target, keys])
+            .output()?;
+        Ok(())
+    }
+
+    fn paste_text(&self, target: &str, text: &str) -> Result<()> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["load-buffer", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        child.wait()?;
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["paste-buffer", "-p", "-t", target])
+            .output()?;
+        Ok(())
+    }
+
+    fn capture_pane(&self, target: &str) -> Result<String> {
+        let output = std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["capture-pane", "-t", target, "-p"])
+            .output()?;
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    fn capture_pane_with_history(&self, target: &str, history_lines: i32) -> Vec<u8> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["capture-pane", "-t", target, "-p", "-e", "-J"])
+            .args(["-S", &format!("-{}", history_lines)])
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default()
+    }
+
+    fn get_cursor_info(&self, target: &str) -> Option<(usize, usize)> {
+        let output = std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["display", "-p", "-t", target, "#{cursor_y} #{pane_height}"])
+            .output()
+            .ok()?;
+
+        if output.status.success() {
+            let output_str = String::from_utf8_lossy(&output.stdout);
+            let parts: Vec<&str> = output_str.trim().split_whitespace().collect();
+            if parts.len() == 2 {
+                let cursor_y: usize = parts[0].parse().ok()?;
+                let pane_height: usize = parts[1].parse().ok()?;
+                return Some((cursor_y, pane_height));
+            }
+        }
+        None
+    }
+
+    fn resize_window(&self, target: &str, width: u16, height: u16) -> Result<()> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["resize-window", "-t", target])
+            .args(["-x", &width.to_string()])
+            .args(["-y", &height.to_string()])
+            .output()?;
+        Ok(())
+    }
+
+    fn pane_current_command(&self, target: &str) -> Option<String> {
+        let output = std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["display", "-p", "-t", target, "#{pane_current_command}"])
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !cmd.is_empty() {
+                Some(cmd)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn has_session(&self, session: &str) -> bool {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["has-session", "-t", session])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn create_session(&self, session: &str, working_dir: &str) -> Result<()> {
+        std::process::Command::new("tmux")
+            .args(["-L", super::AGENT_SERVER])
+            .args(["new-session", "-d", "-s", session])
+            .args(["-c", working_dir])
+            .output()?;
+        Ok(())
+    }
+}

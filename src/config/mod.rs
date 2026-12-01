@@ -1,0 +1,594 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Global configuration (stored in ~/.config/agtx/)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    /// Default agent for new tasks
+    #[serde(default = "default_agent")]
+    pub default_agent: String,
+
+    /// Per-phase agent overrides
+    #[serde(default)]
+    pub agents: PhaseAgentsConfig,
+
+    /// Worktree settings
+    #[serde(default)]
+    pub worktree: WorktreeConfig,
+
+    /// UI theme/colors
+    #[serde(default)]
+    pub theme: ThemeConfig,
+
+    /// Whether to automatically fullscreen-attach to the tmux session when opening a task popup
+    #[serde(default)]
+    pub fullscreen_on_enter: bool,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            default_agent: default_agent(),
+            agents: PhaseAgentsConfig::default(),
+            worktree: WorktreeConfig::default(),
+            theme: ThemeConfig::default(),
+            fullscreen_on_enter: false,
+        }
+    }
+}
+
+/// Theme configuration with hex colors
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeConfig {
+    /// Border color for selected elements (hex, e.g. "#FFFF00")
+    #[serde(default = "default_color_selected")]
+    pub color_selected: String,
+
+    /// Border color for normal/unselected elements (hex, e.g. "#00FFFF")
+    #[serde(default = "default_color_normal")]
+    pub color_normal: String,
+
+    /// Border color for dimmed/inactive elements (hex, e.g. "#666666")
+    #[serde(default = "default_color_dimmed")]
+    pub color_dimmed: String,
+
+    /// Text color for titles (hex, e.g. "#FFFFFF")
+    #[serde(default = "default_color_text")]
+    pub color_text: String,
+
+    /// Accent color for highlights (hex, e.g. "#00FFFF")
+    #[serde(default = "default_color_accent")]
+    pub color_accent: String,
+
+    /// Color for task descriptions (hex, e.g. "#FFB6C1")
+    #[serde(default = "default_color_description")]
+    pub color_description: String,
+
+    /// Color for column headers when not selected (hex, e.g. "#AAAAAA")
+    #[serde(default = "default_color_column_header")]
+    pub color_column_header: String,
+
+    /// Color for popup borders (hex, e.g. "#00FF00")
+    #[serde(default = "default_color_popup_border")]
+    pub color_popup_border: String,
+
+    /// Background color for popup headers (hex, e.g. "#00FFFF")
+    #[serde(default = "default_color_popup_header")]
+    pub color_popup_header: String,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            color_selected: default_color_selected(),
+            color_normal: default_color_normal(),
+            color_dimmed: default_color_dimmed(),
+            color_text: default_color_text(),
+            color_accent: default_color_accent(),
+            color_description: default_color_description(),
+            color_column_header: default_color_column_header(),
+            color_popup_border: default_color_popup_border(),
+            color_popup_header: default_color_popup_header(),
+        }
+    }
+}
+
+fn default_color_selected() -> String {
+    "#ead49a".to_string() // Yellow
+}
+
+fn default_color_normal() -> String {
+    "#5cfff7".to_string() // Cyan
+}
+
+fn default_color_dimmed() -> String {
+    "#9C9991".to_string() // Dark Gray
+}
+
+fn default_color_text() -> String {
+    "#f2ece6".to_string() // Light Rose
+}
+
+fn default_color_accent() -> String {
+    "#5cfff7".to_string() // Cyan
+}
+
+fn default_color_description() -> String {
+    "#C4B0AC".to_string() // Rose (dimmed 80%)
+}
+
+fn default_color_column_header() -> String {
+    "#a0d2fa".to_string() // Light Blue Gray
+}
+
+fn default_color_popup_border() -> String {
+    "#9ffcf8".to_string() // Light Cyan
+}
+
+fn default_color_popup_header() -> String {
+    "#69fae7".to_string() // Light Cyan
+}
+
+impl ThemeConfig {
+    /// Parse a hex color string to RGB tuple
+    pub fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
+        let hex = hex.trim_start_matches('#');
+        if hex.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some((r, g, b))
+    }
+}
+
+fn default_agent() -> String {
+    "claude".to_string()
+}
+
+/// Per-phase agent overrides
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PhaseAgentsConfig {
+    pub research: Option<String>,
+    pub planning: Option<String>,
+    pub running: Option<String>,
+    pub review: Option<String>,
+}
+
+/// Worktree configuration
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeConfig {
+    /// Whether to use git worktrees for task isolation
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Automatically clean up worktrees after merge/reject
+    #[serde(default = "default_true")]
+    pub auto_cleanup: bool,
+
+    /// Base branch to create worktrees from (empty = auto-detect main/master)
+    #[serde(default)]
+    pub base_branch: String,
+
+    /// Directory (relative to project root) where worktrees are created
+    #[serde(default = "default_worktree_dir")]
+    pub worktree_dir: String,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_cleanup: true,
+            base_branch: String::new(),
+            worktree_dir: default_worktree_dir(),
+        }
+    }
+}
+
+fn default_worktree_dir() -> String {
+    crate::git::DEFAULT_WORKTREE_DIR.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Project-specific configuration (stored in .agtx/config.toml)
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectConfig {
+    /// Override default agent for this project
+    pub default_agent: Option<String>,
+
+    /// Per-phase agent overrides for this project
+    pub agents: Option<PhaseAgentsConfig>,
+
+    /// Override base branch for this project
+    pub base_branch: Option<String>,
+
+    /// GitHub URL for this project
+    pub github_url: Option<String>,
+
+    /// Directory (relative to project root) where worktrees are created
+    pub worktree_dir: Option<String>,
+
+    /// Comma-separated list of files to copy from project root into worktrees
+    pub copy_files: Option<String>,
+
+    /// Shell command to run inside the worktree after creation and file copying
+    pub init_script: Option<String>,
+
+    /// Shell command to run inside the worktree before removal
+    pub cleanup_script: Option<String>,
+
+    /// Workflow plugin name (e.g. "gsd", "spec-kit")
+    pub workflow_plugin: Option<String>,
+}
+
+impl GlobalConfig {
+    /// Load global config from default location
+    pub fn load() -> Result<Self> {
+        let config_path = Self::config_path()?;
+
+        if config_path.exists() {
+            let content = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read config from {:?}", config_path))?;
+            toml::from_str(&content).context("Failed to parse global config")
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Save global config to default location
+    pub fn save(&self) -> Result<()> {
+        let config_path = Self::config_path()?;
+
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let content = toml::to_string_pretty(self)?;
+        std::fs::write(&config_path, content)?;
+
+        Ok(())
+    }
+
+    /// Get the path to the global config file
+    /// Always uses ~/.config/agtx/ on all platforms
+    pub fn config_path() -> Result<PathBuf> {
+        let home = std::env::var("HOME").context("Could not determine home directory")?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("agtx")
+            .join("config.toml"))
+    }
+
+    /// Get the path to the global data directory
+    pub fn data_dir() -> Result<PathBuf> {
+        let dirs = directories::ProjectDirs::from("", "", "agtx")
+            .context("Could not determine data directory")?;
+        Ok(dirs.data_dir().to_path_buf())
+    }
+}
+
+impl ProjectConfig {
+    /// Load project config from a project directory
+    pub fn load(project_path: &Path) -> Result<Self> {
+        let config_path = project_path.join(".agtx").join("config.toml");
+
+        if config_path.exists() {
+            let content = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read config from {:?}", config_path))?;
+            toml::from_str(&content).context("Failed to parse project config")
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Save project config
+    pub fn save(&self, project_path: &Path) -> Result<()> {
+        let config_path = project_path.join(".agtx").join("config.toml");
+
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let content = toml::to_string_pretty(self)?;
+        std::fs::write(&config_path, content)?;
+
+        Ok(())
+    }
+}
+
+/// Action to take on first run based on config/data state.
+#[derive(Debug, PartialEq)]
+pub enum FirstRunAction {
+    /// Config file already exists — nothing to do
+    ConfigExists,
+    /// Old config was found and migrated to new location
+    Migrated,
+    /// Existing user (has database) but no config file — save defaults silently
+    ExistingUserSaveDefaults,
+    /// New user — prompt for agent selection
+    NewUserPrompt,
+}
+
+/// Determine what first-run action to take.
+/// Pure logic — no side effects — so it's easily testable.
+pub fn determine_first_run_action(
+    config_exists: bool,
+    migrated: bool,
+    db_exists: bool,
+) -> FirstRunAction {
+    if config_exists {
+        return FirstRunAction::ConfigExists;
+    }
+    if migrated {
+        return FirstRunAction::Migrated;
+    }
+    if db_exists {
+        return FirstRunAction::ExistingUserSaveDefaults;
+    }
+    FirstRunAction::NewUserPrompt
+}
+
+/// Merged configuration (global + project)
+#[derive(Debug, Clone)]
+pub struct MergedConfig {
+    pub default_agent: String,
+    pub phase_agents: PhaseAgentsConfig,
+    pub worktree_enabled: bool,
+    pub auto_cleanup: bool,
+    pub base_branch: String,
+    pub worktree_dir: String,
+    pub github_url: Option<String>,
+    pub theme: ThemeConfig,
+    pub copy_files: Option<String>,
+    pub init_script: Option<String>,
+    pub cleanup_script: Option<String>,
+    pub workflow_plugin: Option<String>,
+    pub fullscreen_on_enter: bool,
+}
+
+impl MergedConfig {
+    /// Create merged config from global and project configs
+    pub fn merge(global: &GlobalConfig, project: &ProjectConfig) -> Self {
+        let project_agents = project.agents.clone().unwrap_or_default();
+        Self {
+            default_agent: project
+                .default_agent
+                .clone()
+                .unwrap_or_else(|| global.default_agent.clone()),
+            phase_agents: PhaseAgentsConfig {
+                research: project_agents.research.or(global.agents.research.clone()),
+                planning: project_agents.planning.or(global.agents.planning.clone()),
+                running: project_agents.running.or(global.agents.running.clone()),
+                review: project_agents.review.or(global.agents.review.clone()),
+            },
+            worktree_enabled: global.worktree.enabled,
+            auto_cleanup: global.worktree.auto_cleanup,
+            base_branch: project
+                .base_branch
+                .clone()
+                .unwrap_or_else(|| global.worktree.base_branch.clone()),
+            worktree_dir: project
+                .worktree_dir
+                .clone()
+                .unwrap_or_else(|| global.worktree.worktree_dir.clone()),
+            github_url: project.github_url.clone(),
+            theme: global.theme.clone(),
+            copy_files: project.copy_files.clone(),
+            init_script: project.init_script.clone(),
+            cleanup_script: project.cleanup_script.clone(),
+            workflow_plugin: project.workflow_plugin.clone(),
+            fullscreen_on_enter: global.fullscreen_on_enter,
+        }
+    }
+
+    /// Get the agent name for a given phase.
+    /// Falls back to default_agent if no phase-specific override is set.
+    pub fn agent_for_phase(&self, phase: &str) -> &str {
+        self.explicit_agent_for_phase(phase)
+            .unwrap_or(&self.default_agent)
+    }
+
+    /// Get the explicitly configured agent for a phase, if any.
+    /// Returns None when no phase-specific override is set (no fallback).
+    pub fn explicit_agent_for_phase(&self, phase: &str) -> Option<&str> {
+        match phase {
+            "research" => self.phase_agents.research.as_deref(),
+            "planning" | "planning_with_research" => self.phase_agents.planning.as_deref(),
+            "running" | "running_with_research_or_planning" => self.phase_agents.running.as_deref(),
+            "review" => self.phase_agents.review.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Workflow plugin configuration loaded from plugin.toml
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowPlugin {
+    pub name: String,
+    pub description: Option<String>,
+    pub init_script: Option<String>,
+    /// List of supported agent names (e.g. ["claude", "codex", "gemini", "opencode"]).
+    /// If empty or omitted, all agents are assumed supported.
+    #[serde(default)]
+    pub supported_agents: Vec<String>,
+    #[serde(default)]
+    pub artifacts: PluginArtifacts,
+    #[serde(default)]
+    pub commands: PluginCommands,
+    #[serde(default)]
+    pub prompts: PluginPrompts,
+    #[serde(default)]
+    pub prompt_triggers: PluginPromptTriggers,
+    /// Extra directories to copy from project root to worktrees (e.g. [".specify"]).
+    #[serde(default)]
+    pub copy_dirs: Vec<String>,
+    /// Individual files to copy from project root to worktrees (e.g. ["PROJECT.md"]).
+    /// Merged with project-level copy_files during worktree setup.
+    #[serde(default)]
+    pub copy_files: Vec<String>,
+    /// When true, enables Review → Planning transition for multi-phase workflows.
+    #[serde(default)]
+    pub cyclic: bool,
+    /// When true, send a "clear context" command (agent-specific) before the
+    /// phase skill and prompt on phase transitions. Currently honored only for
+    /// Claude Code (`/clear`); other agents fall through to normal send.
+    #[serde(default)]
+    pub clear_context_on_advance: bool,
+    /// Files/dirs to copy from worktree back to project root after a phase completes.
+    /// Keyed by phase name (e.g. { research = ["PROJECT.md", ".planning"] }).
+    #[serde(default)]
+    pub copy_back: std::collections::HashMap<String, Vec<String>>,
+    /// Auto-dismiss rules for interactive prompts that appear before the prompt trigger.
+    /// Each rule specifies patterns to detect and keystrokes to send in response.
+    #[serde(default)]
+    pub auto_dismiss: Vec<AutoDismiss>,
+}
+
+/// Rule for auto-dismissing interactive prompts in the tmux pane.
+/// When all `detect` patterns are present in the pane content (AND logic),
+/// the `response` keystrokes are sent automatically.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoDismiss {
+    /// All patterns must be present in pane content for the rule to trigger.
+    pub detect: Vec<String>,
+    /// Newline-separated keystrokes to send (e.g. "2\nEnter").
+    pub response: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginArtifacts {
+    #[serde(default)]
+    pub preresearch: Vec<String>,
+    pub research: Option<String>,
+    pub planning: Option<String>,
+    pub running: Option<String>,
+    pub review: Option<String>,
+}
+
+/// Slash commands to invoke per phase (sent via tmux send_keys as real interactive commands).
+/// e.g. "/gsd:plan-phase 1" or "/speckit.plan"
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCommands {
+    /// Command to run before research artifacts exist (e.g. "/gsd:new-project").
+    /// Used only when no research artifacts are found in the project root.
+    /// Falls back to `research` if not set.
+    pub preresearch: Option<String>,
+    pub research: Option<String>,
+    pub planning: Option<String>,
+    pub running: Option<String>,
+    pub review: Option<String>,
+}
+
+/// Task content prompts per phase (sent after the command).
+/// Should contain just the task description, not slash commands.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginPrompts {
+    pub research: Option<String>,
+    pub planning: Option<String>,
+    pub planning_with_research: Option<String>,
+    pub running: Option<String>,
+    /// Prompt for Running after research or planning. Usually empty — prior phase provides context.
+    pub running_with_research_or_planning: Option<String>,
+    pub review: Option<String>,
+}
+
+/// Text patterns to wait for before sending the prompt for each phase.
+/// When set, the system polls the tmux pane for this text before sending the prompt.
+/// Useful for interactive commands like /gsd:new-project that ask questions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginPromptTriggers {
+    pub research: Option<String>,
+    pub planning: Option<String>,
+    pub running: Option<String>,
+    pub review: Option<String>,
+}
+
+impl WorkflowPlugin {
+    /// Check if a phase's command or prompt contains `{task}`, meaning the phase
+    /// can receive task context directly and can be entered from Backlog.
+    /// If neither command nor prompt has `{task}`, the phase depends on a prior phase.
+    /// If no command AND no prompt exist at all (e.g. void plugin), the phase is ungated.
+    pub fn phase_accepts_task(&self, phase: &str) -> bool {
+        let cmd = match phase {
+            "planning" => self.commands.planning.as_deref(),
+            "running" => self.commands.running.as_deref(),
+            _ => None,
+        };
+
+        let prompt = match phase {
+            "planning" => self.prompts.planning.as_deref(),
+            "running" => self.prompts.running.as_deref(),
+            _ => None,
+        };
+
+        // No command and no prompt → ungated (e.g. void plugin)
+        if cmd.is_none() && prompt.is_none() {
+            return true;
+        }
+
+        cmd.map_or(false, |c| c.contains("{task}"))
+            || prompt.map_or(false, |p| p.contains("{task}"))
+    }
+
+    /// Check if the given agent is supported by this plugin.
+    /// Returns true if supported_agents is empty (all agents allowed) or contains the agent.
+    pub fn supports_agent(&self, agent_name: &str) -> bool {
+        self.supported_agents.is_empty() || self.supported_agents.iter().any(|a| a == agent_name)
+    }
+
+    /// Load a plugin by name, checking project-local then global directories
+    pub fn load(name: &str, project_path: Option<&Path>) -> Result<Self> {
+        // 1. Check project-local
+        if let Some(pp) = project_path {
+            let local_path = pp
+                .join(".agtx")
+                .join("plugins")
+                .join(name)
+                .join("plugin.toml");
+            if local_path.exists() {
+                let content = std::fs::read_to_string(&local_path)?;
+                return toml::from_str(&content).context("Failed to parse plugin.toml");
+            }
+        }
+        // 2. Check global
+        let home = std::env::var("HOME").context("Could not determine home directory")?;
+        let global_path = PathBuf::from(home)
+            .join(".config")
+            .join("agtx")
+            .join("plugins")
+            .join(name)
+            .join("plugin.toml");
+        if global_path.exists() {
+            let content = std::fs::read_to_string(&global_path)?;
+            return toml::from_str(&content).context("Failed to parse plugin.toml");
+        }
+        anyhow::bail!("Plugin '{}' not found", name)
+    }
+
+    /// Get the plugin directory path (for reading skill files)
+    pub fn plugin_dir(name: &str, project_path: Option<&Path>) -> Option<PathBuf> {
+        // Same lookup order: project-local first, then global
+        if let Some(pp) = project_path {
+            let local = pp.join(".agtx").join("plugins").join(name);
+            if local.join("plugin.toml").exists() {
+                return Some(local);
+            }
+        }
+        let home = std::env::var("HOME").ok()?;
+        let global = PathBuf::from(home)
+            .join(".config")
+            .join("agtx")
+            .join("plugins")
+            .join(name);
+        if global.join("plugin.toml").exists() {
+            return Some(global);
+        }
+        None
+    }
+}
